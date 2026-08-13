@@ -2285,6 +2285,153 @@ private:
         return true;
     }
 
+    // [CKPT_SIDECAR] Context checkpoints live only in process memory and are NOT part of the
+    // llama_state_seq file format. Persist them in a sidecar next to the slot-save file so that a
+    // restore in a FRESH process can roll back mid-prompt instead of re-prefilling. This is what
+    // makes cold-start restore work for SWA and hybrid/recurrent models: without it a bare
+    // state_seq_load leaves pos_min >= pos_min_thold with an empty checkpoint list, the search in
+    // update_slots() finds nothing and takes do_reset ("forcing full prompt re-processing due to
+    // lack of cache data"). Ported from llama-turboquant tools/server/server-context.cpp:2222.
+    //
+    // Format v2 = turboquant's v1 plus data_spec. v1 files are still readable (data_spec empty).
+    // id_task is deliberately NOT serialized: it is a live task id, meaningless in a new process,
+    // and the default -1 is the semantically correct value for "not created by the current task".
+    static bool checkpoints_save_sidecar(const std::list<common_prompt_checkpoint> & checkpoints,
+                                         const std::string & filepath,
+                                         uint32_t ctx_fingerprint) {
+        FILE * f = fopen(filepath.c_str(), "wb");
+        if (f == nullptr) {
+            return false;
+        }
+
+        bool ok = true;
+
+        const uint32_t magic   = 0x4C434B50; // "PKCL"
+        const uint32_t version = 2;
+        const uint32_t count   = (uint32_t) checkpoints.size();
+
+        ok = ok && fwrite(&magic,           sizeof(magic),           1, f) == 1;
+        ok = ok && fwrite(&version,         sizeof(version),         1, f) == 1;
+        ok = ok && fwrite(&count,           sizeof(count),           1, f) == 1;
+        ok = ok && fwrite(&ctx_fingerprint, sizeof(ctx_fingerprint), 1, f) == 1;
+
+        for (const auto & cur : checkpoints) {
+            const int64_t  n_tokens = cur.n_tokens;
+            const int32_t  pos_min  = cur.pos_min;
+            const int32_t  pos_max  = cur.pos_max;
+            const uint64_t n_tgt    = cur.data_tgt.size();
+            const uint64_t n_dft    = cur.data_dft.size();
+            const uint64_t n_spec   = cur.data_spec.size();
+
+            ok = ok && fwrite(&n_tokens, sizeof(n_tokens), 1, f) == 1;
+            ok = ok && fwrite(&pos_min,  sizeof(pos_min),  1, f) == 1;
+            ok = ok && fwrite(&pos_max,  sizeof(pos_max),  1, f) == 1;
+            ok = ok && fwrite(&n_tgt,    sizeof(n_tgt),    1, f) == 1;
+            ok = ok && fwrite(&n_dft,    sizeof(n_dft),    1, f) == 1;
+            ok = ok && fwrite(&n_spec,   sizeof(n_spec),   1, f) == 1;
+            ok = ok && (n_tgt  == 0 || fwrite(cur.data_tgt.data(),  1, n_tgt,  f) == n_tgt);
+            ok = ok && (n_dft  == 0 || fwrite(cur.data_dft.data(),  1, n_dft,  f) == n_dft);
+            ok = ok && (n_spec == 0 || fwrite(cur.data_spec.data(), 1, n_spec, f) == n_spec);
+        }
+
+        fclose(f);
+        return ok;
+    }
+
+    // [CKPT_SIDECAR] Returns false (leaving `checkpoints` untouched) on any problem, which
+    // reproduces exactly the pre-patch behaviour. The fingerprint check matters because
+    // common_prompt_checkpoint::load_tgt() calls GGML_ABORT on a size mismatch, so a blob from a
+    // differently-configured context must never reach it.
+    static bool checkpoints_load_sidecar(std::list<common_prompt_checkpoint> & checkpoints,
+                                         const std::string & filepath,
+                                         uint32_t ctx_fingerprint) {
+        FILE * f = fopen(filepath.c_str(), "rb");
+        if (f == nullptr) {
+            return false;
+        }
+
+        uint32_t magic = 0, version = 0, count = 0, fingerprint = 0;
+
+        bool ok = fread(&magic,   sizeof(magic),   1, f) == 1 &&
+                  fread(&version, sizeof(version), 1, f) == 1 &&
+                  fread(&count,   sizeof(count),   1, f) == 1 &&
+                  magic == 0x4C434B50 && (version == 1 || version == 2) && count <= 1024;
+
+        if (ok && version >= 2) {
+            ok = fread(&fingerprint, sizeof(fingerprint), 1, f) == 1 &&
+                 fingerprint == ctx_fingerprint;
+        }
+
+        std::list<common_prompt_checkpoint> loaded;
+
+        for (uint32_t i = 0; ok && i < count; ++i) {
+            auto & cur = loaded.emplace_back();
+
+            int32_t  pos_min = 0;
+            int32_t  pos_max = 0;
+            uint64_t n_tgt   = 0;
+            uint64_t n_dft   = 0;
+            uint64_t n_spec  = 0;
+
+            ok = ok && fread(&cur.n_tokens, sizeof(cur.n_tokens), 1, f) == 1;
+            ok = ok && fread(&pos_min, sizeof(pos_min), 1, f) == 1;
+            ok = ok && fread(&pos_max, sizeof(pos_max), 1, f) == 1;
+            ok = ok && fread(&n_tgt,   sizeof(n_tgt),   1, f) == 1;
+            ok = ok && fread(&n_dft,   sizeof(n_dft),   1, f) == 1;
+            if (version >= 2) {
+                ok = ok && fread(&n_spec, sizeof(n_spec), 1, f) == 1;
+            }
+
+            // sanity: refuse absurd blob sizes (16 GiB per blob)
+            ok = ok && n_tgt <= (1ull << 34) && n_dft <= (1ull << 34) && n_spec <= (1ull << 34);
+
+            if (ok) {
+                cur.pos_min = pos_min;
+                cur.pos_max = pos_max;
+                cur.data_tgt.resize(n_tgt);
+                cur.data_dft.resize(n_dft);
+                cur.data_spec.resize(n_spec);
+                ok = ok && (n_tgt  == 0 || fread(cur.data_tgt.data(),  1, n_tgt,  f) == n_tgt);
+                ok = ok && (n_dft  == 0 || fread(cur.data_dft.data(),  1, n_dft,  f) == n_dft);
+                ok = ok && (n_spec == 0 || fread(cur.data_spec.data(), 1, n_spec, f) == n_spec);
+            }
+        }
+
+        fclose(f);
+
+        if (!ok) {
+            return false;
+        }
+
+        checkpoints = std::move(loaded);
+
+        return true;
+    }
+
+    // [CKPT_SIDECAR] Cheap compatibility tag for the sidecar. Catches the realistic drift cases
+    // (ctx-size / parallel / model changed in config.yaml between save and restore).
+    uint32_t checkpoints_ctx_fingerprint() const {
+        const llama_model * model = llama_get_model(ctx_tgt);
+
+        uint64_t h = 1469598103934665603ull; // FNV-1a
+        const auto mix = [&h](uint64_t v) {
+            for (int i = 0; i < 8; ++i) {
+                h ^= (v >> (i * 8)) & 0xff;
+                h *= 1099511628211ull;
+            }
+        };
+
+        mix((uint64_t) llama_n_ctx(ctx_tgt));
+        mix((uint64_t) llama_n_ctx_seq(ctx_tgt));
+        mix((uint64_t) llama_model_n_embd(model));
+        mix((uint64_t) llama_model_n_layer(model));
+        mix((uint64_t) llama_model_n_head_kv(model));
+        mix((uint64_t) llama_model_size(model));
+        mix((uint64_t) (ctx_dft != nullptr));
+
+        return (uint32_t) (h ^ (h >> 32));
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
@@ -2533,6 +2680,17 @@ private:
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
 
+                    // [CKPT_SIDECAR] persist the context checkpoints alongside the state file.
+                    // Only SWA / recurrent / FULL-seq-rm models ever have any (see do_checkpoint
+                    // in update_slots), so this is a no-op for plain full-attention models.
+                    if (!slot->prompt.checkpoints.empty()) {
+                        if (checkpoints_save_sidecar(slot->prompt.checkpoints, filepath + ".ckpt", checkpoints_ctx_fingerprint())) {
+                            SLT_INF(*slot, "saved %zu context checkpoints to sidecar\n", slot->prompt.checkpoints.size());
+                        } else {
+                            SLT_WRN(*slot, "failed to write checkpoint sidecar %s\n", (filepath + ".ckpt").c_str());
+                        }
+                    }
+
                     auto res = std::make_unique<server_task_result_slot_save_load>();
                     res->id       = task.id;
                     res->id_slot  = id_slot;
@@ -2575,6 +2733,17 @@ private:
                     tokens.resize(token_count);
                     slot->prompt.clear();
                     slot->prompt.tokens.insert(tokens);
+
+                    // [CKPT_SIDECAR] reload the checkpoints written at save time (slot->prompt.clear()
+                    // above wiped the list). Without them an SWA / hybrid-recurrent slot restored from
+                    // disk has pos_min >= pos_min_thold and nothing to roll back to, so the next request
+                    // re-prefills the entire prompt. If no sidecar exists, nothing is synthesized: the
+                    // behaviour is then byte-for-byte what it was before this patch.
+                    if (params_base.n_ctx_checkpoints > 0 && token_count > 0) {
+                        if (checkpoints_load_sidecar(slot->prompt.checkpoints, filepath + ".ckpt", checkpoints_ctx_fingerprint())) {
+                            SLT_INF(*slot, "restored %zu context checkpoints from sidecar\n", slot->prompt.checkpoints.size());
+                        }
+                    }
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
