@@ -392,10 +392,14 @@ class ModelBase:
 
                 return (scales[g_idx].float() * (weight - zeros[g_idx]).float()).T
 
-            def dequant_packed(w: Tensor, scale: Tensor, shape_tensor: Tensor, zero_point: Tensor | None, num_bits: int, group_size: int):
+            def dequant_packed(w: Tensor, scale: Tensor, shape_tensor: Tensor, zero_point: Tensor | None, num_bits: int, group_size: int | None):
                 assert w.dtype == torch.int32
                 shape = tuple(shape_tensor.tolist())
                 assert len(shape) == 2
+                if group_size is None:
+                    # channel-wise strategy: one scale per output row, which is
+                    # the same thing as a single group spanning the whole row
+                    group_size = shape[1]
                 mask = (1 << num_bits) - 1
 
                 shifts = torch.arange(0, 32 - (num_bits - 1), num_bits, dtype=torch.int32)
@@ -492,9 +496,38 @@ class ModelBase:
                     and all(g.get("format") == "nvfp4-pack-quantized" for g in groups.values() if isinstance(g, dict))
                 )
 
-                if len(groups) > 1 and not nvfp4_compressed_tensors:
+                # A checkpoint may mix schemes across config groups (e.g. 2-bit
+                # routed experts, 8-bit attention, channel-wise lm_head), so for
+                # pack-quantized the config is resolved per tensor instead of
+                # once for the whole model.
+                multi_group_ok = nvfp4_compressed_tensors or quant_format == "pack-quantized"
+                if len(groups) > 1 and not multi_group_ok:
                     raise NotImplementedError("Can't handle multiple config groups for compressed-tensors yet")
                 weight_config = tuple(groups.values())[0]["weights"]
+
+                def ct_matches(patterns: Iterable[str] | None, module_name: str) -> bool:
+                    # compressed-tensors matcher syntax: a "re:"-prefixed entry is
+                    # a regex, anything else is a literal module name.
+                    for pattern in patterns or ():
+                        if pattern.startswith("re:"):
+                            if re.match(pattern[3:], module_name):
+                                return True
+                        elif pattern == module_name:
+                            return True
+                    return False
+
+                ignored_targets = quant_config.get("ignore") or []
+
+                def weight_config_for(module_name: str) -> dict[str, Any] | None:
+                    # Returns None when the module is explicitly ignored.
+                    if ct_matches(ignored_targets, module_name):
+                        return None
+                    for group in groups.values():
+                        if isinstance(group, dict) and ct_matches(group.get("targets"), module_name):
+                            return group["weights"]
+                    raise ValueError(
+                        f"No compressed-tensors config group matches {module_name!r}"
+                    )
 
                 if quant_format == "float-quantized" or quant_format == "int-quantized" or quant_format == "naive-quantized":
                     block_size = weight_config.get("block_structure", None)
@@ -516,21 +549,30 @@ class ModelBase:
                             if self._fp8_as_q8 and is_fp8:
                                 self._fp8_dequantized.add(weight_name)
                 elif quant_format == "pack-quantized":
-                    assert weight_config.get("strategy") == "group"
-                    assert weight_config.get("type", "int") == "int"
-                    num_bits = weight_config.get("num_bits")
-                    group_size = weight_config.get("group_size")
-                    assert isinstance(num_bits, int)
-                    assert isinstance(group_size, int)
                     for name in self.model_tensors.keys():
                         if name.endswith(".weight_packed"):
                             base_name = name.removesuffix("_packed")
+                            tensor_config = weight_config_for(base_name.removesuffix(".weight"))
+                            if tensor_config is None:
+                                continue
+                            assert tensor_config.get("type", "int") == "int"
+                            strategy = tensor_config.get("strategy")
+                            assert strategy == "group" or strategy == "channel"
+                            num_bits = tensor_config.get("num_bits")
+                            assert isinstance(num_bits, int)
+                            if strategy == "group":
+                                group_size = tensor_config.get("group_size")
+                                assert isinstance(group_size, int)
+                            else:
+                                # channel-wise, dequant_packed derives the row length
+                                group_size = None
                             w = self.model_tensors[name]
                             scale = self.model_tensors[base_name + "_scale"]
                             shape = self.model_tensors[base_name + "_shape"]
                             zero_point = self.model_tensors.get(base_name + "_zero_point", lambda: None)
                             new_tensors[base_name] = (
-                                lambda w=w, scale=scale, shape=shape, zero_point=zero_point: dequant_packed(
+                                lambda w=w, scale=scale, shape=shape, zero_point=zero_point,
+                                num_bits=num_bits, group_size=group_size: dequant_packed(
                                     w(), scale(), shape(), zero_point(), num_bits, group_size,
                                 )
                             )
