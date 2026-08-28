@@ -9,8 +9,16 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #endif
 
-// Caller guarantees valid spec constants: S_V % COLS_PER_WG == 0 and S_V % LANES_PER_COLUMN == 0,
-// so no bounds checking is needed.
+#ifndef GDN_SCALAR_SG32_DECODE
+#define GDN_SCALAR_SG32_DECODE 0
+#endif
+
+#if GDN_SCALAR_SG32_DECODE
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
+// Caller guarantees valid spec constants: S_V % COLS_PER_WG == 0 and
+// S_V % LANES_PER_COLUMN == 0, so no bounds checking is needed.
 layout(constant_id = 0) const uint S_V = 128;
 layout(constant_id = 1) const uint KDA = 0;
 layout(constant_id = 2) const uint SUBGROUP_SIZE = 32;
@@ -41,11 +49,16 @@ layout(binding = 3) readonly  buffer GBuf     { FLOAT_TYPE data_g[];     };
 layout(binding = 4) readonly  buffer BetaBuf  { FLOAT_TYPE data_beta[];  };
 layout(binding = 5) readonly  buffer StateBuf { FLOAT_TYPE data_state[]; };
 layout(binding = 6)           buffer DstBuf   { FLOAT_TYPE data_dst[];   };
+#ifndef GDN_CACHE_FUSION
+#define GDN_CACHE_FUSION 0
+#endif
+#if GDN_CACHE_FUSION
+layout(binding = 7)           buffer StateOutBuf { FLOAT_TYPE data_state_out[]; };
+#endif
 
 #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
 shared FLOAT_TYPE temp[SUBGROUP_SIZE];
 
-// This does a reduction across groups of LANES_PER_COLUMN
 FLOAT_TYPE reduce_add_shmem(FLOAT_TYPE partial) {
     const uint lane = gl_SubgroupInvocationID;
     temp[lane] = partial;
@@ -62,14 +75,11 @@ FLOAT_TYPE reduce_add_shmem(FLOAT_TYPE partial) {
 }
 #endif
 
-// clusterSize for subgroupClusteredAdd must be a compile-time constant; branch on spec constant
 FLOAT_TYPE reduce_partial(FLOAT_TYPE partial) {
     switch (LANES_PER_COLUMN) {
         case 1u:
             return partial;
 #if USE_SUBGROUP_CLUSTERED
-        // Workaround for GLSL requiring a literal constant for the cluster size.
-        // The branches should all fold away.
         case 2u:
             return subgroupClusteredAdd(partial, 2u);
         case 4u:
@@ -95,26 +105,24 @@ FLOAT_TYPE reduce_partial(FLOAT_TYPE partial) {
 void main() {
     const uint head_id = gl_WorkGroupID.x;
     const uint seq_id = gl_WorkGroupID.y;
-    const uint lane = gl_SubgroupInvocationID % LANES_PER_COLUMN;
-    const uint col = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
+    const uint sg_lane = gl_SubgroupInvocationID;
+    const uint lane = sg_lane % LANES_PER_COLUMN;
+    const uint lane_group = sg_lane / LANES_PER_COLUMN;
+    const uint col = gl_WorkGroupID.z * COLS_PER_WG + lane_group;
 
     const uint iq1 = head_id % neq1;
     const uint iq3 = seq_id / rq3;
 
     const uint state_size = S_V * S_V;
-    // input state holds s0 only [S_v, S_v, H, n_seqs]: per-seq stride is H*D.
     const uint state_in_base       = (seq_id * H + head_id) * state_size;
-    // output state layout per slot: same per-(seq,head) offset as the single-slot case.
     const uint state_out_base      = (seq_id * H + head_id) * state_size;
     const uint state_size_per_snap = state_size * H * n_seqs;
 
     FLOAT_TYPE s_shard[ROWS_PER_LANE];
     [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-        s_shard[r] = FLOAT_TYPE(data_state[state_in_base + col * S_V + r * LANES_PER_COLUMN + lane]);
+        s_shard[r] = FLOAT_TYPE(
+            data_state[state_in_base + col * S_V + r * LANES_PER_COLUMN + lane]);
     }
-
-    // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
-    // When n_tokens < K, only slots 0..n_tokens-1 are written; older slots are caller-owned.
 
     uint attn_off = (seq_id * n_tokens * H + head_id) * S_V;
 
@@ -123,6 +131,85 @@ void main() {
         const uint k_off = q_off;
         const uint v_off = seq_id * sv3 + t * sv2 + head_id * sv1;
         const uint gb_off = seq_id * sb3 + t * sb2 + head_id * sb1;
+
+        FLOAT_TYPE attn_col;
+
+#if GDN_SCALAR_SG32_DECODE
+        // Host routes here only for:
+        // S_V=128, KDA=0, wave32, LANES_PER_COLUMN=8, n_tokens=1.
+        //
+        // n_tokens is dst->src[2]->ne[2] (V), which is the tensor upstream
+        // derives it from. It is NOT dst->src[0]->ne[2] (Q): Q is broadcast on
+        // ne[1]/ne[3], which is what neq1/rq3 above exist to unpack.
+        //
+        // There are four 8-lane column groups in the wave. Q/K are identical
+        // across all four groups, so only group 0 loads them and subgroupShuffle
+        // broadcasts them.
+        //
+        // K is streamed twice rather than retained as k_reg[16]. This trades a
+        // second set of 128 K element loads for much lower live VGPR pressure.
+        // Relative to upstream, Q/K element loads per workgroup fall from
+        // 4*(Q+K)=1024 floats to (Q+2K)=384 floats.
+
+        FLOAT_TYPE beta_src = FLOAT_TYPE(0.0f);
+        FLOAT_TYPE g_src    = FLOAT_TYPE(0.0f);
+
+        if (sg_lane == 0u) {
+            beta_src = FLOAT_TYPE(data_beta[gb_off]);
+            g_src    = exp(FLOAT_TYPE(data_g[gb_off]));
+        }
+
+        const FLOAT_TYPE beta_val = subgroupShuffle(beta_src, 0u);
+        const FLOAT_TYPE g_val    = subgroupShuffle(g_src,    0u);
+
+        // One V load per column instead of one identical load per lane.
+        FLOAT_TYPE v_src = FLOAT_TYPE(0.0f);
+        if (lane == 0u) {
+            v_src = FLOAT_TYPE(data_v[v_off + col]);
+        }
+        const uint column_leader = lane_group * LANES_PER_COLUMN;
+        const FLOAT_TYPE v_val = subgroupShuffle(v_src, column_leader);
+
+        FLOAT_TYPE kv_shard = FLOAT_TYPE(0.0f);
+
+        [[unroll]]
+        for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+            FLOAT_TYPE k_src = FLOAT_TYPE(0.0f);
+            if (lane_group == 0u) {
+                const uint i = r * LANES_PER_COLUMN + lane;
+                k_src = FLOAT_TYPE(data_k[k_off + i]);
+            }
+            const FLOAT_TYPE k_val = subgroupShuffle(k_src, lane);
+            kv_shard += g_val * s_shard[r] * k_val;
+        }
+
+        const FLOAT_TYPE kv_col = reduce_partial(kv_shard);
+        const FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
+
+        FLOAT_TYPE attn_partial = FLOAT_TYPE(0.0f);
+
+        [[unroll]]
+        for (uint r = 0u; r < ROWS_PER_LANE; ++r) {
+            FLOAT_TYPE k_src = FLOAT_TYPE(0.0f);
+            FLOAT_TYPE q_src = FLOAT_TYPE(0.0f);
+
+            if (lane_group == 0u) {
+                const uint i = r * LANES_PER_COLUMN + lane;
+                k_src = FLOAT_TYPE(data_k[k_off + i]);
+                q_src = FLOAT_TYPE(data_q[q_off + i]);
+            }
+
+            const FLOAT_TYPE k_val = subgroupShuffle(k_src, lane);
+            const FLOAT_TYPE q_val = subgroupShuffle(q_src, lane);
+
+            s_shard[r] = g_val * s_shard[r] + k_val * delta_col;
+            attn_partial += s_shard[r] * q_val;
+        }
+
+        attn_col = reduce_partial(attn_partial);
+
+#else
+        // Upstream generic path preserved as fallback.
         const FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[gb_off]);
 
         FLOAT_TYPE k_reg[ROWS_PER_LANE];
@@ -162,7 +249,8 @@ void main() {
             s_shard[r] = g_exp[r] * s_shard[r] + k_reg[r] * delta_col;
             attn_partial += s_shard[r] * q_reg[r];
         }
-        FLOAT_TYPE attn_col = reduce_partial(attn_partial);
+        attn_col = reduce_partial(attn_partial);
+#endif
 
         if (lane == 0) {
             data_dst[attn_off + col] = attn_col * scale;
@@ -173,9 +261,11 @@ void main() {
         if (K > 1u) {
             const int target_slot = int(n_tokens) - 1 - int(t);
             if (target_slot >= 0 && target_slot < int(K)) {
-                const uint slot_base = s_off + uint(target_slot) * state_size_per_snap + state_out_base;
+                const uint slot_base =
+                    s_off + uint(target_slot) * state_size_per_snap + state_out_base;
                 [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                    data_dst[slot_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[r];
+                    data_dst[slot_base + col * S_V +
+                             r * LANES_PER_COLUMN + lane] = s_shard[r];
                 }
             }
         }
@@ -183,7 +273,13 @@ void main() {
 
     if (K == 1u) {
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            data_dst[s_off + state_out_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[r];
+#if GDN_CACHE_FUSION
+            data_state_out[state_out_base + col * S_V +
+                           r * LANES_PER_COLUMN + lane] = s_shard[r];
+#else
+            data_dst[s_off + state_out_base + col * S_V +
+                     r * LANES_PER_COLUMN + lane] = s_shard[r];
+#endif
         }
     }
 }

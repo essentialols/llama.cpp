@@ -1,0 +1,89 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "generic_binary_head.glsl"
+#include "types.glsl"
+
+// constant_id 0 is norepeat in generic_binary_head.glsl.
+layout(constant_id = 1) const bool do_multiply = false;
+
+// Specialized for exactly 128 F32 columns per row on a wave32 device.
+//
+// The host gate in ggml_vk_op_get_pipeline() (src0->ne[0] == 128) is what
+// guarantees ncols == 128; the check below is an unreachable backstop that
+// fails loudly (NaN) instead of silently (uninitialised dst).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint ncols = p.ne00;
+
+    const uint nrows     = gl_NumWorkGroups.x;
+    const uint nchannels = gl_NumWorkGroups.y;
+
+    const uint row     = gl_WorkGroupID.x;
+    const uint channel = gl_WorkGroupID.y;
+    const uint samp    = gl_WorkGroupID.z;
+    const uint lane    = gl_LocalInvocationID.x;
+
+    const uint a_offset =
+        samp * p.nb03 + channel * p.nb02 + row * p.nb01 + get_aoffset();
+    const uint b_offset = src1_idx(0, row, channel, samp) + get_boffset();
+    const uint d_offset =
+        ((samp * nchannels + channel) * nrows + row) * ncols + get_doffset();
+
+    if (ncols != 128u) {
+        // Unreachable if the host gate holds. Poison every element upstream
+        // rms_norm.comp would have written, so a shape mismatch can never be
+        // mistaken for a result.
+        const float SG32_POISON = uintBitsToFloat(0x7FC00000u); // quiet NaN
+        for (uint col = lane; col < ncols; col += 32u) {
+            data_d[d_offset + col] = D_TYPE(SG32_POISON);
+        }
+        return;
+    }
+
+    FLOAT_TYPE sumsq = FLOAT_TYPE(0.0f);
+
+    [[unroll]]
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint col = lane + 32u * j;
+        const FLOAT_TYPE x = FLOAT_TYPE(data_a[a_offset + col]);
+        sumsq = fma(x, x, sumsq);
+    }
+
+    sumsq = subgroupAdd(sumsq);
+
+    const FLOAT_TYPE mean  = sumsq / FLOAT_TYPE(128.0f);
+    const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.param1));
+
+    if (do_multiply) {
+        if (ncols > p.ne10) {
+            [[unroll]]
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint col = lane + 32u * j;
+                data_d[d_offset + col] =
+                    D_TYPE(scale *
+                           FLOAT_TYPE(data_a[a_offset + col]) *
+                           FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]));
+            }
+        } else {
+            [[unroll]]
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint col = lane + 32u * j;
+                data_d[d_offset + col] =
+                    D_TYPE(scale *
+                           FLOAT_TYPE(data_a[a_offset + col]) *
+                           FLOAT_TYPE(data_b[b_offset + col]));
+            }
+        }
+    } else {
+        [[unroll]]
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint col = lane + 32u * j;
+            data_d[d_offset + col] =
+                D_TYPE(scale * FLOAT_TYPE(data_a[a_offset + col]));
+        }
+    }
+}

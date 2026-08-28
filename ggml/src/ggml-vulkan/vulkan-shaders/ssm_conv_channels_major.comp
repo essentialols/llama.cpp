@@ -1,0 +1,78 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 32;
+layout(constant_id = 1) const uint TOKENS_PER_WG = 16;
+layout(constant_id = 2) const bool APPLY_BIAS = false;
+layout(constant_id = 3) const bool APPLY_SILU = false;
+
+layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Src0 { float src0[]; };
+layout(binding = 1) readonly buffer Src1 { float src1[]; };
+layout(binding = 2) readonly buffer Bias { float bias[]; };
+layout(binding = 3) buffer Dst { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint nb01; uint nb02;
+    uint nb11;
+    uint dst_nb0; uint dst_nb1; uint dst_nb2;
+    uint nc; uint ncs; uint nr; uint n_t; uint n_s;
+} p;
+
+void main() {
+    const uint channel = gl_GlobalInvocationID.x;
+    const uint token   = gl_WorkGroupID.y * TOKENS_PER_WG + gl_LocalInvocationID.y;
+    const uint seq     = gl_WorkGroupID.z;
+
+    if (channel >= p.nr || token >= p.n_t || seq >= p.n_s) {
+        return;
+    }
+
+    // src0 is the logical [time,channels,seq] metadata transpose of a
+    // contiguous [channels,time,seq] allocation. nb01 is therefore one
+    // channel (4 bytes). The physical time stride is channels*sizeof(float)
+    // and can be recovered from the sequence stride and total time length.
+    if (p.ncs == 0u || p.nb01 != 4u || (p.nb02 % (4u * p.ncs)) != 0u) {
+        return;
+    }
+    const uint channel_stride = 1u;
+    const uint time_stride    = (p.nb02 / 4u) / p.ncs;
+    const uint src0_base = seq * (p.nb02 / 4u) + token * time_stride + channel * channel_stride;
+    const uint src1_base = channel * (p.nb11 / 4u);
+
+    float sum = 0.0f;
+    if (p.nc == 4u) {
+        // Preserve the baseline shader's vec4/dot arithmetic exactly; only the
+        // four loads differ in stride.
+        sum = dot(
+            vec4(
+                src0[src0_base + 0u * time_stride],
+                src0[src0_base + 1u * time_stride],
+                src0[src0_base + 2u * time_stride],
+                src0[src0_base + 3u * time_stride]),
+            vec4(
+                src1[src1_base + 0u],
+                src1[src1_base + 1u],
+                src1[src1_base + 2u],
+                src1[src1_base + 3u])
+        );
+    } else {
+        // Deliberately mirror baseline `sum += a*b` rather than introducing
+        // fma(), which can change rounding and break an exact-output gate.
+        [[unroll]] for (uint i = 0u; i < p.nc; ++i) {
+            sum += src0[src0_base + i * time_stride] * src1[src1_base + i];
+        }
+    }
+
+    if (APPLY_BIAS) {
+        sum += bias[channel];
+    }
+    if (APPLY_SILU) {
+        sum = sum / (1.0f + exp(-sum));
+    }
+
+    const uint dst_idx = seq * (p.dst_nb2 / 4u) + token * (p.dst_nb1 / 4u) + channel;
+    dst[dst_idx] = sum;
+}

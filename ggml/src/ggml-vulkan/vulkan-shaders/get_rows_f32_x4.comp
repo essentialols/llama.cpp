@@ -1,0 +1,34 @@
+#version 450
+
+#include "types.glsl"
+#include "generic_binary_head.glsl"
+
+#extension GL_EXT_control_flow_attributes : require
+
+const uint WG_SIZE = 128;
+const uint ELEMS_PER_WG = 512;
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint i00_base = gl_WorkGroupID.x * ELEMS_PER_WG + gl_LocalInvocationID.x;
+    uint gid_z = gl_GlobalInvocationID.z;
+    while (gid_z < p.ne11 * p.ne12) {
+        uint gid_y = gl_GlobalInvocationID.y;
+        while (gid_y < p.ne10) {
+            const uint i10 = gid_y;
+            const uint i11 = gid_z / p.ne12;
+            const uint i12 = gid_z % p.ne12;
+            const uint i01 = data_b[get_boffset() + i10*p.nb10 + i11*p.nb11 + i12*p.nb12];
+            const uint a_offset = get_aoffset() + i01*p.nb01 + i11*p.nb02 + i12*p.nb03;
+            const uint d_offset = get_doffset() + i10*p.nb21 + i11*p.nb22 + i12*p.nb23;
+            [[unroll]] for (uint j = 0; j < 4; ++j) {
+                const uint i00 = i00_base + j * WG_SIZE;
+                if (i00 < p.ne00) {
+                    data_d[d_offset + i00] = data_a[a_offset + i00];
+                }
+            }
+            gid_y += gl_WorkGroupSize.y * gl_NumWorkGroups.y;
+        }
+        gid_z += gl_WorkGroupSize.z * gl_NumWorkGroups.z;
+    }
+}
