@@ -1,0 +1,59 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "generic_unary_head.glsl"
+#include "types.glsl"
+
+// Specialized for the Q/K normalization shape used by GDN hybrid models.
+// Exactly 128 F32 values per row on a wave32 device.
+//
+// The host gate in ggml_vk_op_get_pipeline() (src0->ne[0] == 128) is what
+// guarantees p.ne00 == 128; the check below is an unreachable backstop that
+// fails loudly (NaN) instead of silently (uninitialised dst).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint row = gl_WorkGroupID.z * 262144u
+                   + gl_WorkGroupID.y * 512u
+                   + gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+
+    const uint a_base = get_aoffset() + src0_idx(row * p.ne00);
+    const uint d_base = get_doffset() + dst_idx(row * p.ne10);
+
+    if (p.ne00 != 128u) {
+        // Unreachable if the host gate holds. Poison every element upstream
+        // l2_norm.comp would have written, so a shape mismatch can never be
+        // mistaken for a result.
+        const float SG32_POISON = uintBitsToFloat(0x7FC00000u); // quiet NaN
+        for (uint i0 = lane; i0 < p.ne00; i0 += 32u) {
+            data_d[d_base + i0 * p.nb10] = D_TYPE(SG32_POISON);
+        }
+        return;
+    }
+
+    FLOAT_TYPE sumsq = FLOAT_TYPE(0.0f);
+
+    [[unroll]]
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint i0 = lane + 32u * j;
+        const FLOAT_TYPE x = FLOAT_TYPE(data_a[a_base + i0 * p.nb00]);
+        sumsq = fma(x, x, sumsq);
+    }
+
+    sumsq = subgroupAdd(sumsq);
+
+    // Match upstream l2_norm.comp:
+    // scale = 1 / max(sqrt(sum(x^2)), eps)
+    const FLOAT_TYPE scale =
+        FLOAT_TYPE(1.0f) / max(sqrt(sumsq), FLOAT_TYPE(p.param1));
+
+    [[unroll]]
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint i0 = lane + 32u * j;
+        data_d[d_base + i0 * p.nb10] =
+            D_TYPE(scale * FLOAT_TYPE(data_a[a_base + i0 * p.nb00]));
+    }
+}

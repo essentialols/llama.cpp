@@ -3,6 +3,8 @@
 #include "llama-impl.h"
 #include "llama-memory-recurrent.h"
 
+#include <cstdlib> // 680m-gpt: SSM-002 canonical-cache channels-major Vulkan
+
 // utility to get one slice from the third dimension
 // input dim:  [x, y, c, b]
 // output dim: [x, y, 1, b]
@@ -463,28 +465,60 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
     cb(conv_states, "conv_states", il);
 
+    const char * ssm_cm_env = std::getenv("GGML_VK_SSM_CHANNELS_MAJOR");
+    // SSM-002 is intentionally prefill-only. Decode remains on the canonical
+    // graph, so a candidate prefill must write the exact canonical cache layout.
+    const bool ssm_channels_major =
+        ssm_cm_env != nullptr && ssm_cm_env[0] == '1' && ssm_cm_env[1] == '\0' &&
+        qkv_mixed->ne[1] > 1;
+
+    // Persistent cache layout remains canonical [d_conv-1, channels, seq]
+    // in both arms. Only the tiny state prefix is materialized channels-major
+    // for candidate prefill; qkv_mixed itself is already [channels,time,seq].
     conv_states = ggml_reshape_3d(ctx0, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);
     cb(conv_states, "conv_states_reshaped", il);
 
-    qkv_mixed = ggml_transpose(ctx0, qkv_mixed);
-    cb(qkv_mixed, "qkv_mixed_transposed", il);
-
-    ggml_tensor * conv_input = ggml_concat(ctx0, conv_states, qkv_mixed, 0);
-    cb(conv_input, "conv_input", il);
+    ggml_tensor * conv_input;
+    if (ssm_channels_major) {
+        ggml_tensor * conv_states_cm = ggml_cont(ctx0, ggml_transpose(ctx0, conv_states));
+        cb(conv_states_cm, "conv_states_cm", il);
+        conv_input = ggml_concat(ctx0, conv_states_cm, qkv_mixed, 1);
+        cb(conv_input, "conv_input_cm", il);
+    } else {
+        qkv_mixed = ggml_transpose(ctx0, qkv_mixed);
+        cb(qkv_mixed, "qkv_mixed_transposed", il);
+        conv_input = ggml_concat(ctx0, conv_states, qkv_mixed, 0);
+        cb(conv_input, "conv_input", il);
+    }
 
     const int64_t row_count = (conv_kernel_size - 1) * conv_channels;
 
     const size_t row_size  = ggml_row_size(conv_states_all->type, row_count);
 
     if (cparams.n_rs_seq == 0) {
-        const int64_t s_idx  = conv_input->ne[0] - conv_states->ne[0];
+        const int64_t s_idx = ssm_channels_major ?
+            conv_input->ne[1] - (conv_kernel_size - 1) :
+            conv_input->ne[0] - conv_states->ne[0];
         const int64_t s_slot = 0;
 
-        ggml_tensor * conv_state_last =
-            ggml_view_3d(ctx0, conv_input,
-                    conv_kernel_size - 1, conv_channels, n_seqs,
-                    conv_input->nb[1], conv_input->nb[2],
-                    ggml_row_size(conv_input->type, s_idx));
+        ggml_tensor * conv_state_last;
+        if (ssm_channels_major) {
+            ggml_tensor * conv_state_last_cm =
+                ggml_view_3d(ctx0, conv_input,
+                        conv_channels, conv_kernel_size - 1, n_seqs,
+                        conv_input->nb[1], conv_input->nb[2],
+                        s_idx * conv_input->nb[1]);
+            cb(conv_state_last_cm, "conv_state_last_cm", il);
+            // Materialize back to canonical [d_conv-1,channels,seq] before
+            // touching persistent cache memory. This is the cache-ABI invariant.
+            conv_state_last = ggml_cont(ctx0, ggml_transpose(ctx0, conv_state_last_cm));
+        } else {
+            conv_state_last =
+                ggml_view_3d(ctx0, conv_input,
+                        conv_kernel_size - 1, conv_channels, n_seqs,
+                        conv_input->nb[1], conv_input->nb[2],
+                        ggml_row_size(conv_input->type, s_idx));
+        }
         cb(conv_state_last, "conv_state_last", il);
 
         ggml_tensor * conv_state_update =
@@ -502,14 +536,27 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
         const int64_t K = (int64_t) cparams.n_rs_seq + 1;
 
         for (int64_t t = 1; t <= K; ++t) {
-            const int64_t s_idx  = std::max<int64_t>(0, conv_input->ne[0] - conv_states->ne[0] - K + t);
+            const int64_t s_idx = ssm_channels_major ?
+                std::max<int64_t>(0, conv_input->ne[1] - (conv_kernel_size - 1) - K + t) :
+                std::max<int64_t>(0, conv_input->ne[0] - conv_states->ne[0] - K + t);
             const int64_t s_slot = K - t;
 
-            ggml_tensor * conv_state_last =
-                ggml_view_3d(ctx0, conv_input,
-                        conv_kernel_size - 1, conv_channels, n_seqs,
-                        conv_input->nb[1], conv_input->nb[2],
-                        ggml_row_size(conv_input->type, s_idx));
+            ggml_tensor * conv_state_last;
+            // 680m-gpt: SSM-002 rollback canonicalize snapshot
+            if (ssm_channels_major) {
+                ggml_tensor * conv_state_last_cm =
+                    ggml_view_3d(ctx0, conv_input,
+                            conv_channels, conv_kernel_size - 1, n_seqs,
+                            conv_input->nb[1], conv_input->nb[2],
+                            s_idx * conv_input->nb[1]);
+                conv_state_last = ggml_cont(ctx0, ggml_transpose(ctx0, conv_state_last_cm));
+            } else {
+                conv_state_last =
+                    ggml_view_3d(ctx0, conv_input,
+                            conv_kernel_size - 1, conv_channels, n_seqs,
+                            conv_input->nb[1], conv_input->nb[2],
+                            ggml_row_size(conv_input->type, s_idx));
+            }
 
             ggml_tensor * conv_state_update =
                 ggml_view_2d(ctx0,
@@ -521,7 +568,14 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
         }
     }
 
-    return conv_input;
+    if (ssm_channels_major) {
+        // Metadata only. ggml_ssm_conv still sees its canonical logical
+        // [time,channels,seq] shape; Vulkan recognizes the backing strides and
+        // gathers along physical time with the dedicated shader.
+        conv_input = ggml_transpose(ctx0, conv_input);
+        cb(conv_input, "conv_input_cm_view", il);
+    }
+    return conv_input; // 680m-gpt: SSM-002 canonical-cache channels-major Vulkan
 }
 
 ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(

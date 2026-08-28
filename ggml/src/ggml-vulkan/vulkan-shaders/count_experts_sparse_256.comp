@@ -1,0 +1,48 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+// Decode-specialized exact histogram for 256-expert MoE routing.
+layout(push_constant) uniform parameter {
+    uint ne00;
+    uint ne01;
+    uint nb00;
+    uint nb01;
+    uint a_offset;
+} p;
+
+const uint BLOCK_SIZE = 64;
+const uint N_EXPERTS = 256;
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0) readonly buffer A { uint data_a[]; };
+layout(binding = 1) writeonly buffer D { uint data_d[]; };
+
+// 1 KiB LDS. Consecutive lanes clear/write consecutive 32-bit bins.
+shared uint counts[N_EXPERTS];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+
+    for (uint i = tid; i < N_EXPERTS; i += BLOCK_SIZE) {
+        counts[i] = 0;
+    }
+    barrier();
+
+    // Keep the generic shader's stride/offset semantics. Duplicate IDs are
+    // legal for GGML_OP_MUL_MAT_ID, so an active-bit shortcut is not exact.
+    const uint num_elements = p.ne00 * p.ne01;
+    for (uint idx = tid; idx < num_elements; idx += BLOCK_SIZE) {
+        const uint i01 = idx / p.ne00;
+        const uint i00 = idx - i01 * p.ne00;
+        const uint expert_id = data_a[p.a_offset + i01 * p.nb01 + i00 * p.nb00];
+        if (expert_id < N_EXPERTS) {
+            atomicAdd(counts[expert_id], 1);
+        }
+    }
+    barrier();
+
+    for (uint i = tid; i < N_EXPERTS; i += BLOCK_SIZE) {
+        data_d[i] = counts[i];
+    }
+}
