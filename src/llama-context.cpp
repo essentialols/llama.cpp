@@ -14,13 +14,83 @@
 
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <vector>
 #include <stdexcept>
 
 //
 // llama_context
 //
+
+struct llama_router_input_dump {
+    explicit llama_router_input_dump(const char * path) : file(std::fopen(path, "ab")) {
+        if (file == nullptr) {
+            LLAMA_LOG_ERROR("%s: failed to open LLAMA_DUMP_ROUTER_INPUTS path '%s'\n", __func__, path);
+        }
+    }
+
+    ~llama_router_input_dump() {
+        if (file != nullptr) {
+            std::fclose(file);
+        }
+    }
+
+    bool write(ggml_tensor * t) {
+        if (file == nullptr) {
+            return true;
+        }
+
+        int il = -1;
+        if (std::sscanf(t->name, "ffn_moe_router_input-%d", &il) != 1) {
+            return true;
+        }
+
+        const int64_t n_embd   = t->ne[0];
+        const int64_t n_tokens = t->ne[1];
+
+        if (n_embd <= 0 || n_tokens <= 0) {
+            return true;
+        }
+
+        const size_t n_bytes = ggml_nbytes(t);
+        data.resize(n_bytes);
+        ggml_backend_tensor_get(t, data.data(), 0, n_bytes);
+
+        hidden.resize(n_embd);
+
+        for (int32_t it = 0; it < (int32_t) n_tokens; ++it) {
+            switch (t->type) {
+                case GGML_TYPE_F32:
+                    std::memcpy(hidden.data(), data.data() + it*t->nb[1], n_embd*sizeof(float));
+                    break;
+                case GGML_TYPE_F16:
+                    ggml_fp16_to_fp32_row((const ggml_fp16_t *) (data.data() + it*t->nb[1]), hidden.data(), n_embd);
+                    break;
+                case GGML_TYPE_BF16:
+                    ggml_bf16_to_fp32_row((const ggml_bf16_t *) (data.data() + it*t->nb[1]), hidden.data(), n_embd);
+                    break;
+                default:
+                    LLAMA_LOG_ERROR("%s: unsupported router input tensor type %s\n", __func__, ggml_type_name(t->type));
+                    return true;
+            }
+
+            const int32_t layer_id = il;
+            const int32_t token_id = it;
+            std::fwrite(&layer_id, sizeof(layer_id), 1, file);
+            std::fwrite(&token_id, sizeof(token_id), 1, file);
+            std::fwrite(hidden.data(), sizeof(float), hidden.size(), file);
+        }
+
+        return true;
+    }
+
+    FILE * file = nullptr;
+    std::vector<uint8_t> data;
+    std::vector<float> hidden;
+};
 
 static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     switch (ctx_type) {
@@ -87,6 +157,10 @@ llama_context::llama_context(
 
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
+
+    if (const char * path = getenv("LLAMA_DUMP_ROUTER_INPUTS")) {
+        router_input_dump = std::make_unique<llama_router_input_dump>(path);
+    }
 
     cparams.ctx_other = nullptr;
 
@@ -1326,7 +1400,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        if (router_input_dump) {
+            ggml_backend_sched_set_eval_callback(sched.get(),
+                    [](ggml_tensor * t, bool ask, void * user_data) {
+                        auto * dump = (llama_router_input_dump *) user_data;
+                        const bool is_router_input = std::strncmp(t->name, "ffn_moe_router_input-", 21) == 0;
+                        if (ask) {
+                            return is_router_input;
+                        }
+                        return !is_router_input || dump->write(t);
+                    }, router_input_dump.get());
+        } else {
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        }
 
         //const auto t_start_us = ggml_time_us();
 

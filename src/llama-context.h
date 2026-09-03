@@ -19,6 +19,7 @@ class llama_batch_allocr;
 
 class llama_io_read_i;
 class llama_io_write_i;
+struct llama_router_input_dump;
 
 // "memory" as in abstract memory for the context
 struct llama_memory_i;
@@ -372,6 +373,8 @@ private:
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
+
+    std::unique_ptr<llama_router_input_dump> router_input_dump;
 
     // perf
     mutable int64_t t_start_us  = 0;

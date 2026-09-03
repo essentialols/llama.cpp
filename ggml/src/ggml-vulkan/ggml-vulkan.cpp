@@ -3284,8 +3284,18 @@ static vk_subbuffer ggml_vk_subbuffer(const ggml_backend_vk_context* ctx, const 
     return { buf, offset, ggml_vk_get_max_buffer_range(ctx, buf, offset) };
 }
 
+
+// B0: Barrier instrumentation
+static std::atomic<uint64_t> vk_barrier_count{0};
+static bool vk_barrier_stats_enabled = (getenv("GGML_VK_BARRIER_STATS") != nullptr);
+static void ggml_vk_barrier_stats_init() {
+    static bool done = false;
+    if (!done) { vk_barrier_stats_enabled = (getenv("GGML_VK_BARRIER_STATS") != nullptr); done = true; }
+}
+
 static void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
     VK_LOG_DEBUG("ggml_vk_sync_buffers()");
+    if (vk_barrier_stats_enabled) { vk_barrier_count.fetch_add(1, std::memory_order_relaxed); }
 
     const bool transfer_queue = subctx->p->q->transfer_only;
 
@@ -14857,6 +14867,11 @@ static void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     // wait for any pending command buffers to finish
     ggml_vk_synchronize(ctx);
 
+    ggml_vk_barrier_stats_init();
+    if (vk_barrier_stats_enabled) {
+        uint64_t cnt = vk_barrier_count.exchange(0, std::memory_order_relaxed);
+        if (cnt > 0) { fprintf(stderr, "VK_BARRIER_STATS: global_barriers=%lu\n", (unsigned long)cnt); }
+    }
     ggml_vk_graph_cleanup(ctx);
 
     ggml_vk_destroy_buffer(ctx->prealloc_x);
