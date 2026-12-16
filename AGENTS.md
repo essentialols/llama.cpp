@@ -188,3 +188,75 @@ Chat template and parser:
 - [PEG parser](docs/development/parsing.md) - alternative to regex that llama.cpp uses to parse model's output
 - [Auto parser](docs/autoparser.md) - higher-level parser that uses PEG under the hood, automatically detect model-specific features
 - [Jinja engine](common/jinja/README.md)
+
+## Notes for this fork (essentialols/llama.cpp)
+
+This section is an addition to the upstream `AGENTS.md` that already sits at the repo root. Upstream's `AGENTS.md`, `CONTRIBUTING.md`, `README.md` and `docs/` still apply in full; nothing here replaces them.
+
+### What this copy is
+
+A public GitHub fork of ggml-org/llama.cpp, created on 2026-07-06. `master` is the upstream tree as of that day (last commit 2026-07-06) and holds no commits by the fork owner. It has not been synced since.
+
+The owner's work lives on five branches. The other 613 branches came with the fork and have no owner commits at their tips. No tests and no docs were added for any of the owner's changes.
+
+### Owner branches
+
+| Branch | Sits on | Owner commits |
+| --- | --- | --- |
+| `vulkan-nontemporal-weight-loads` | `master` | 1 (2026-07-06) |
+| `vulkan-uma-dual-access` | `master` | 1 (2026-07-06), was PR #1 inside this fork, closed unmerged |
+| `vulkan-moe-highexpert-vecid` | upstream as of 2026-07-17 | 1 (2026-07-18) |
+| `gsq-multigroup-compressed-tensors` | upstream as of 2026-07-17 | 4 (the one above plus three more) |
+| `gsq-rebase-20260903` | upstream as of 2026-09-03 | the same 4, rebased; this is the newest work |
+
+`gsq-rebase-20260903` is the branch to start from. The two single-commit branches on `master` are not part of it.
+
+### What the owner changed
+
+All Vulkan work is aimed at an AMD RDNA2 integrated GPU (the commit messages name a Radeon 680M under RADV).
+
+On `vulkan-nontemporal-weight-loads` (`ggml/src/ggml-vulkan/ggml-vulkan.cpp`): `ggml_vk_mark_nontemporal_weight_loads()` patches SPIR-V at pipeline creation so loads from descriptor binding 0 carry the NonTemporal bit. It runs only on AMD, only when `GGML_VK_NONTEMPORAL_WEIGHTS` is set, and only for pipelines whose name contains `matmul`, `mul_mat_vec` or `flash_attn`.
+
+On `vulkan-uma-dual-access` (same file): with `GGML_VK_UMA_DUAL_ACCESS` set on a UMA device, the Vulkan buffer type reports `is_host`, `get_base` returns the host-mapped pointer, and `vk_tensor_offset()` uses that base.
+
+On the `gsq-*` branches, four commits:
+
+1. `ggml_vk_use_mul_mat_vec_id()` also picks the `mul_mat_vec_id` path when the weight tensor has more than 64 experts and the batch is at most 256. Not gated.
+2. `tools/server/server-context.cpp`, marked `[CKPT_SIDECAR]`: slot save also writes the slot's context checkpoints to `<slot file>.ckpt`, and slot restore reads them back when `n_ctx_checkpoints > 0` and a context fingerprint matches. With no sidecar, or on any read problem, behaviour is as upstream. The commit message says it was ported from llama-turboquant.
+3. `conversion/base.py`: compressed-tensors `pack-quantized` checkpoints may have several config groups. The weight config is resolved per tensor by matching the module name against each group's `targets` (`re:` prefix means regex) and the top-level `ignore` list; `strategy` may be `group` or `channel`. The commit message says this is for GSQ checkpoints with three groups.
+4. "Vulkan/GDN fastpath set": `ggml-vulkan.cpp`, `vulkan-shaders/vulkan-shaders-gen.cpp`, `vulkan-shaders/gated_delta_net.comp`, `src/models/delta-net-base.cpp`, and new shaders `get_rows_f32_x4.comp`, `l2_norm_sg32.comp`, `rms_norm_sg32.comp`, `ssm_conv_channels_major.comp`, `count_experts_sparse_256.comp`. The commit message says it is a snapshot of working-tree edits from which a `llama-server` binary in use on the owner's machine was built, committed as found.
+
+Behaviour of commit 4 that is on without any environment variable:
+
+- AMD: `ggml_vk_should_use_mmvq()` returns true for Q2_K and Q3_K.
+- All vendors: the `mul_mat_vec_id_*_q8_1_f32` pipelines for Q3_K to Q6_K are created with `2*rm_kq_int` rows instead of `1*rm_kq_int`.
+- `pipelineExecutableInfo` is set to `VK_TRUE` when the pipeline-executable-properties extension is supported.
+- RDNA2 with 32-wide subgroups: `rms_norm` and `l2_norm` on F32 rows of exactly 128 columns use the `_sg32` shaders; switch off with `GGML_VK_DISABLE_RDNA2_NORM`.
+- RDNA2: single-token gated-delta-net decode (S_v 128, no KDA) uses a dedicated pipeline; switch off with `GGML_VK_DISABLE_RDNA2_GDN`.
+
+Opt-in switches added by commit 4 (names only; values are parsed where they are read):
+
+- `GGML_VK_GDN_GEOMETRY`, `GGML_VK_GDN_CACHE_FUSION`
+- `GGML_VK_KQ_DMMV_RM`, `GGML_VK_KQ_DMMV_WG`
+- `GGML_VK_GET_ROWS_X4`, `GGML_VK_GET_ROWS_X4_DEBUG`
+- `GGML_VK_SSM_CHANNELS_MAJOR`, `GGML_VK_SSM_CHANNELS_MAJOR_DEBUG` (read in `src/models/delta-net-base.cpp` as well as in the backend, so it changes graph construction; prefill only)
+
+### Things to know before editing
+
+- `count_experts_sparse_256.comp` is not registered in `vulkan-shaders-gen.cpp` and not referenced in `ggml-vulkan.cpp`, so no pipeline uses it.
+- A comment in `ggml-vulkan.cpp` refers to `apply_680m_fastpaths_v2.py`. That script is not in this repo.
+- Several fast paths are hard-wired to exact shapes (128 columns, 524288-element rows, 32 heads, one token, one sequence). The selection code in `ggml_vk_op_get_pipeline()` is the only guard; read it before touching the shaders.
+- Find the owner's edits by the markers `[CKPT_SIDECAR]`, `SSM-002`, `ROWS-002`, `MARKER_WAVE32_GATE_FIX` and the `_sg32` / `_rdna2` pipeline names.
+
+### How to work here
+
+- Build as `docs/build.md` describes: `cmake -B build -DGGML_VULKAN=ON`, then `cmake --build build --config Release`. The root `Makefile` only prints an error pointing to CMake.
+- A new Vulkan shader needs four things: the `.comp` file under `ggml/src/ggml-vulkan/vulkan-shaders/`, a `string_to_spv(...)` line in `vulkan-shaders-gen.cpp`, a `ggml_vk_create_pipeline(...)` call in `ggml_vk_load_shaders()`, and a selection site in `ggml_vk_op_get_pipeline()`.
+- Follow the pattern the existing edits use: gate fork-specific routing on vendor/architecture and on an environment variable, so that an unset variable gives upstream routing.
+- Upstream `CONTRIBUTING.md` asks for a `test-backend-ops` run (source in `tests/test-backend-ops.cpp`) after any `ggml` change. The owner's fast paths have no cases there.
+- Keep `master` free of fork commits, as it is now; put changes on a branch.
+
+### Not without the owner
+
+- Pushing, opening pull requests (here or upstream), syncing or rebasing onto upstream, force-pushing, or deleting any branch, including the inherited upstream ones.
+- Sending anything to upstream. Upstream's `AGENTS.md` forbids agent-written commit messages, PR descriptions and automated PRs, and this fork is public.
